@@ -1,6 +1,6 @@
 import {
     ADVENTURE, BACKGROUND, BACKGROUND_PICKS, BACKGROUND_UPGRADES, FCB_COST, FREE, KNOWLEDGE, MERGED, MODE_A_EXPERT, MODE_A_MASTER, RETIRED,
-    backgroundUpgradeLimits, effectiveRanks, emptyAllocation, fcbPurchases, fcbUsed, legacyFormulaIds, movePerformUpgrades, normalizeSkillId, resolveId,
+    backgroundUpgradeLimits, effectiveRanks, emptyAllocation, fcbPurchases, fcbUsed, legacyFormulaIds, movePerformUpgrades, normalizeSkillId, permanentIntelligence, resolveId,
     setFcbPurchase, setSkillTier, skillTier, validateAllocation
 } from "./skill-proficiency-rules.mjs";
 
@@ -12,6 +12,7 @@ const SETTINGS = { enabled: "skillProficiencyEnabled", mode: "skillProficiencyMo
 const activeModels = new WeakMap();
 const sheetViews = new WeakMap();
 const protectedRoot = `flags.${MODULE}.${FLAG}`;
+const replaceAllocationPath = `flags.${MODULE}.==${FLAG}`;
 const labels = { athletics: "Athletics", prf: "Perform", arcana: "Arcana", folklore: "Folklore", nature: "Nature",
     religion: "Religion", society: "Society" };
 const localSaves = new Set();
@@ -26,14 +27,31 @@ function stateFor(actor) {
         { ...emptyAllocation(), mode: game.settings.get(MODULE, SETTINGS.mode) }));
 }
 
+function intelligenceFor(actor) {
+    const permanentTypes = ["base", "untypedPerm", "racial", "inherent"];
+    const sources = [];
+    for (const item of actor.items) {
+        const tattoo = item.type === "equipment" && /^tattoo of vast intelligence(?:\s*\+\d+)?$/i.test(item.name.trim());
+        const passive = ["race", "class", "feat"].includes(item.type);
+        if ((!tattoo && !passive) || !item.isActive) continue;
+        for (const change of item.system.changes ?? []) {
+            const type = change.type;
+            if (change.target !== "int" || change.operator !== "add" ||
+                (tattoo ? type !== "enh" : !permanentTypes.includes(type))) continue;
+            const formula = String(change.formula).trim();
+            if (!/^[+-]?\d+$/.test(formula)) continue;
+            sources.push({ name: item.name, value: Number(formula), type });
+        }
+    }
+    return permanentIntelligence(actor._source.system.abilities?.int?.value ?? 10, sources);
+}
+
 function factsFor(actor, state = stateFor(actor)) {
     const classes = actor.items.filter(item => item.type === "class" && item.system.level > 0 &&
         !["racial", "mythic"].includes(item.system.subType));
     classes.sort((left, right) => left.sort - right.sort);
     const startingClass = classes.find(item => item.id === state.startingClass) ?? classes[0];
-    // Use the permanent score stored on the actor. Gear, buffs, damage and drain
-    // enter the normal PF1 check modifier pipeline, never the training budget.
-    const score = actor._source.system.abilities?.int?.value ?? 10;
+    const intelligenceDetails = intelligenceFor(actor);
     const race = actor.race;
     const human = [race?.system.tag, race?.name].some(value => value?.trim().toLowerCase() === "human");
     const skillFcb = classes.filter(item => pf1.config.favoredClassTypes.includes(item.subType))
@@ -41,8 +59,8 @@ function factsFor(actor, state = stateFor(actor)) {
     return {
         human, skillFcb,
         level: classes.reduce((total, item) => total + item.system.level, 0),
-        base: startingClass?.system.skillsPerLevel ?? 0, intelligence: Math.floor((score - 10) / 2),
-        startingClass, classes
+        base: startingClass?.system.skillsPerLevel ?? 0, intelligence: intelligenceDetails.modifier,
+        intelligenceDetails, startingClass, classes
     };
 }
 
@@ -53,7 +71,8 @@ function buildModel(actor, state = stateFor(actor)) {
     const groups = Object.create(null);
     const classSkills = new Set(actor.items.filter(item => ["class", "race", "feat"].includes(item.type))
         .flatMap(item => Object.keys(item.system.classSkills ?? {}).filter(id => item.system.classSkills[id] === true)));
-    const mapping = game.settings.get(MODULE, SETTINGS.mapping);
+    const mapping = Object.fromEntries(Object.entries(game.settings.get(MODULE, SETTINGS.mapping))
+        .filter(([source, destination]) => !source.startsWith("cs_") && !String(destination).startsWith("cs_")));
     const classSources = id => {
         const defaults = MERGED[id] ?? [];
         const sources = defaults.filter(key => (mapping[key] ?? id) === id);
@@ -87,19 +106,23 @@ function buildModel(actor, state = stateFor(actor)) {
         catalog[id] = { id, category, name: name.trim(), ability, acp: false, rt: true, background: true,
             cs: classSkills.has(category) || classSkills.has(id) };
     }
-    const { errors, limit } = validateAllocation(state, facts, catalog);
+    const { errors, limit, training } = validateAllocation(state, facts, catalog);
     const mode = game.settings.get(MODULE, SETTINGS.mode);
     if (state.mode !== mode) errors.push(`The GM must approve reallocation to Model ${mode}.`);
     if (state.startingClass && !facts.classes.some(item => item.id === state.startingClass)) {
         errors.push("The recorded starting class is missing. Ask the GM to correct it.");
     }
     errors.push(...specialtyErrors);
-    return { state, facts, catalog, groups, limit, errors, mapping, mode };
+    return { state, facts, catalog, groups, limit, training, errors, mapping, mode };
 }
 
 function project(actor) {
-    if (!applies(actor) || factsFor(actor).level < 1) return;
+    if (!applies(actor)) return;
     const model = buildModel(actor);
+    if (model.facts.level < 1) {
+        activeModels.delete(actor);
+        return;
+    }
     const projected = { ...model.groups };
     for (const skill of Object.values(model.catalog)) {
         const tier = skillTier(skill.id, model.state, !model.errors.length);
@@ -155,13 +178,6 @@ function roll(wrapper, id, options = {}) {
     return wrapper(result.id, { ...options, task, bonus });
 }
 
-const CONSOLIDATED_PREVIEW = {
-    cs_acr: ["acr", "fly", "rid"], cs_ath: ["athletics"], cs_fin: ["dev", "slt"],
-    cs_inf: ["dip", "blf", "int"], cs_nat: ["nature", "han", "rid"], cs_per: ["per", "sen"],
-    cs_prf: ["prf", "dis"], cs_reg: ["religion", "arcana"], cs_soc: ["society", "folklore", "lor"],
-    cs_spl: ["arcana"], cs_ste: ["ste"], cs_sur: ["sur", "hea"], cs_lin: ["lin"], cs_craft: ["crf", "pro", "art"]
-};
-
 function findReferences(value, path = "", found = []) {
     if (typeof value === "string") {
         const ids = legacyFormulaIds(value);
@@ -180,21 +196,18 @@ function findReferences(value, path = "", found = []) {
     return found;
 }
 
-function preview(actor, source = "core") {
+function preview(actor) {
     const model = buildModel(actor);
-    const originals = actor._source.system.skills ?? {};
-    const sourceSkills = source === "consolidated"
-        ? { ...originals, ...actor.getFlag(MODULE, "consolidated_skills") } : originals;
+    const sourceSkills = actor._source.system.skills ?? {};
     const entries = [];
     for (const [key, record] of Object.entries(sourceSkills)) {
+        if (key.startsWith("cs_")) continue;
         for (const [id, skill] of [[key, record], ...Object.entries(record?.subSkills ?? {})
             .map(([sub, data]) => [`${key}.${sub}`, data])]) {
             if (!skill?.rank) continue;
             const result = resolveId(id, model.catalog, model.mapping);
-            const candidates = source === "consolidated" && Object.hasOwn(CONSOLIDATED_PREVIEW, id)
-                ? CONSOLIDATED_PREVIEW[id] : result.status === "ok" ? [result.id] : [];
-            entries.push({ id, rank: skill.rank, candidates, retired: RETIRED.has(id), name: skill.name ?? id,
-                note: id === "cs_spl" ? "Arcana can represent prior arcane knowledge. Review separate magic-use references." : undefined });
+            const candidates = result.status === "ok" ? [result.id] : [];
+            entries.push({ id, rank: skill.rank, candidates, retired: RETIRED.has(id), name: skill.name ?? id });
         }
     }
     const items = Array.from(actor.items).flatMap(item => {
@@ -202,8 +215,9 @@ function preview(actor, source = "core") {
         return references.length ? [{ id: item.id, name: item.name, references }] : [];
     });
     const classSources = actor.items.filter(item => ["class", "race", "feat"].includes(item.type))
-        .map(item => ({ name: item.name, skills: Object.keys(item.system.classSkills ?? {}).filter(id => item.system.classSkills[id]) }));
-    return { source, targetVersion: 1, entries, items, classSources };
+        .map(item => ({ name: item.name, skills: Object.keys(item.system.classSkills ?? {})
+            .filter(id => !id.startsWith("cs_") && item.system.classSkills[id]) }));
+    return { source: "core", targetVersion: 1, entries, items, classSources };
 }
 
 function same(a, b) {
@@ -234,8 +248,8 @@ async function saveAllocation(actor, next, expected) {
     try {
         const replacement = { ...next, startingClass: next.startingClass ?? factsFor(actor).startingClass?.id,
             revision: expected + 1, editId: foundry.utils.randomID() };
-        const updated = await actor.update({ [protectedRoot]: replacement }, {
-            ymgSkillAllocation: { expected, replacement }, recursive: false, diff: false
+        const updated = await actor.update({ [replaceAllocationPath]: replacement }, {
+            ymgSkillAllocation: { expected, replacement }, diff: false
         });
         if (!updated || actor.getFlag(MODULE, FLAG)?.editId !== replacement.editId) {
             throw new Error("The skill allocation could not be saved. Reopen the editor and try again.");
@@ -300,6 +314,50 @@ function select(options) {
 
 function description(skill) {
     return skill.category ? `${BACKGROUND[skill.category]} (${skill.name})` : skill.name;
+}
+
+function trainingBreakdown(model) {
+    if (!model?.training) return null;
+    const { facts, state, training } = model;
+    return {
+        ...training,
+        startingClass: facts.startingClass?.name ?? null,
+        classBase: facts.base,
+        level: facts.level,
+        intelligence: facts.intelligenceDetails,
+        ordinaryUsed: state.ordinary.length,
+        backgroundUsed: state.background.length,
+        automatic: FREE.length,
+        fcbSpent: fcbUsed(state),
+        fcbAvailable: facts.skillFcb
+    };
+}
+
+function renderTrainingBreakdown(model, view) {
+    const report = trainingBreakdown(model);
+    if (!report) return null;
+    const details = element("details");
+    details.open = Boolean(view.trainingOpen);
+    details.addEventListener("toggle", () => { if (details.isConnected) view.trainingOpen = details.open; });
+    details.append(element("summary", "How Trained is calculated"));
+    const { intelligence } = report;
+    const signed = value => value < 0 ? String(value) : `+${value}`;
+    const entries = [
+        [`${report.startingClass ?? "Starting class"} base choices`, report.classBase],
+        [`Permanent Intelligence ${intelligence.score} (base ${intelligence.baseScore})`, signed(intelligence.modifier)],
+        ["Class and Intelligence subtotal (minimum 1)", report.classAndIntelligence],
+        [`Level ${report.level} progression`, signed(report.levelChoices)],
+        ["Human bonus", signed(report.humanChoice)],
+        ["GM adjustments", signed(report.adjustment)],
+        ["Ordinary Trained choices", `${report.ordinaryUsed} / ${report.allowed}`]
+    ];
+    const list = element("ul");
+    for (const [label, value] of entries) list.append(element("li", `${label} · ${value}`));
+    for (const source of intelligence.sources) {
+        list.append(element("li", `${source.name} · ${signed(source.value)} Intelligence${source.applied ? "" : " (does not stack)"}`));
+    }
+    details.append(list);
+    return details;
 }
 
 function counters(model, background) {
@@ -416,20 +474,14 @@ function skillTable(actor, model, draft, background, onTier, onFcb) {
     return table;
 }
 
-function reviewPanel(actor, state, source, onConfirm) {
-    const report = preview(actor, source);
+function reviewPanel(actor, state, onConfirm) {
+    const report = preview(actor);
     const panel = element("div");
     const ranks = element("ul");
     for (const entry of report.entries) {
         const destinations = entry.candidates.map(id => labels[id] ?? game.i18n.localize(pf1.config.skills[id] ?? id));
         ranks.append(element("li", `${entry.name} · ${entry.rank} legacy ranks · ${destinations.join(" / ") ||
-            (entry.retired ? "Retired" : "Review required")}${entry.note ? ` · ${entry.note}` : ""}`));
-        if (entry.candidates.length > 1 && onConfirm) {
-            const picker = select([["", "Choose the former use"], ...entry.candidates.map((id, index) => [id, destinations[index]])]);
-            picker.dataset.legacySkill = entry.id;
-            picker.value = state.decisions.find(decision => decision.id === entry.id)?.destination ?? "";
-            ranks.lastElementChild.append(picker);
-        }
+            (entry.retired ? "Retired" : "Review required")}`));
     }
     panel.append(element("h3", "Legacy ranks"), ranks);
     if (!report.entries.length) panel.append(element("p", "No purchased ranks found."));
@@ -451,12 +503,9 @@ function reviewPanel(actor, state, source, onConfirm) {
         panel.append(refs);
     }
     if (!report.items.length) panel.append(element("p", "No legacy item references found."));
-    if (onConfirm) panel.append(button("Use preview in rebuild", () => {
-        const selections = [...panel.querySelectorAll("[data-legacy-skill]")];
-        if (selections.some(entry => !entry.value)) throw new Error("Choose the former use for every ambiguous investment.");
-        state.decisions = selections.map(entry => ({ id: entry.dataset.legacySkill, destination: entry.value }));
-        state.migration = { source, sourceVersion: source === "core" ? game.system.version : "consolidated",
-            targetVersion: 1, reviewedAt: new Date().toISOString(), items: report.items };
+    panel.append(button("Mark Core PF1 review complete", () => {
+        state.migration = { source: report.source, sourceVersion: game.system.version,
+            targetVersion: report.targetVersion, reviewedAt: new Date().toISOString(), items: report.items };
         onConfirm();
     }));
     return panel;
@@ -504,7 +553,7 @@ function gmAllocation(actor, model, view, render) {
     const details = element("details");
     details.open = view.gmOpen;
     details.addEventListener("toggle", () => { if (details.isConnected) view.gmOpen = details.open; });
-    details.append(element("summary", "GM adjustments and migration"));
+    details.append(element("summary", "GM adjustments and PF1 review"));
     if (model.mode !== state.mode) details.append(button(`Reallocate to Model ${model.mode}`, () => {
         state.mode = model.mode;
         state.expert = [];
@@ -528,24 +577,18 @@ function gmAllocation(actor, model, view, render) {
     }));
     details.append(adjustment);
     for (const entry of state.adjustments) details.append(element("p", `${entry.amount} · ${entry.reason}`));
-    const sources = select([["core", "Core PF1"], ["consolidated", "Consolidated + Background"]]);
-    sources.value = view.reviewSource;
-    sources.setAttribute("aria-label", "Migration source");
-    sources.addEventListener("change", () => { view.reviewSource = sources.value; });
     const review = element("div");
-    const migration = element("div", undefined, { class: "ymg-skill-controls" });
-    migration.append(sources, button("Preview migration", () => {
-        review.replaceChildren(reviewPanel(actor, state, view.reviewSource, render));
-    }));
-    details.append(migration, review);
-    if (state.migration) details.append(element("p", `Migration source · ${state.migration.source}`));
+    details.append(button("Review Core PF1 skill references", () => {
+        review.replaceChildren(reviewPanel(actor, state, render));
+    }), review);
+    if (state.migration?.source === "core") details.append(element("p", "Core PF1 review completed."));
     return details;
 }
 
 function gmSkillReview(app, actor, model) {
     const wrapper = element("div");
-    const issues = preview(actor, model.state.migration?.source).items;
-    if (issues.length) wrapper.append(element("p", `${issues.length} item(s) reference legacy skills. Review them in Edit skills → GM adjustments and migration.`));
+    const issues = preview(actor).items;
+    if (issues.length) wrapper.append(element("p", `${issues.length} item(s) reference legacy skills. Review them in Edit skills → GM adjustments and PF1 review.`));
     const magicItems = actor.items.filter(item => item.type === "consumable" &&
         ["wand", "staff", "scroll"].includes(item.system.subType) && item.actions?.size);
     if (!magicItems.length) return wrapper;
@@ -580,7 +623,7 @@ function renderSheet(app, html) {
     const savedModel = activeModels.get(actor);
     if (!tab || !savedModel) return;
 
-    const view = sheetViews.get(app) ?? { background: false, scroll: [0, 0], reviewSource: "core" };
+    const view = sheetViews.get(app) ?? { background: false, scroll: [0, 0] };
     sheetViews.set(app, view);
     const editable = actor.isOwner && app.isEditable !== false;
     if (!editable) view.draft = null;
@@ -639,6 +682,10 @@ function renderSheet(app, html) {
         scroller.dataset.background = String(Number(background));
         scroller.inert = Boolean(view.saving);
         if (model.errors.length) scroller.append(element("p", model.errors.join(" "), { role: "alert", class: "ymg-skill-error" }));
+        if (!background) {
+            const breakdown = renderTrainingBreakdown(model, view);
+            if (breakdown) scroller.append(breakdown);
+        }
         if (game.user.isGM && draft) scroller.append(gmAllocation(actor, model, view, render));
         if (game.user.isGM && !draft && !background) scroller.append(gmSkillReview(app, actor, model));
         if (background && editable && !view.specialtyOpen) {
@@ -673,13 +720,14 @@ function renderSheet(app, html) {
 function actorUpdate(actor, changed, options, userId) {
     if (!applies(actor)) return;
     const flattened = foundry.utils.flattenObject(changed);
-    const touchesAllocation = Object.keys(flattened).some(key => key === protectedRoot ||
-        key.startsWith(`${protectedRoot}.`) || key === `flags.${MODULE}.-=${FLAG}` ||
-        key === `flags.-=${MODULE}` || key === "flags");
+    const touchesAllocation = Object.keys(flattened).some(key =>
+        [protectedRoot, replaceAllocationPath, `flags.==${MODULE}`, "==flags"].some(path =>
+            key === path || key.startsWith(`${path}.`)) ||
+        [`flags.${MODULE}.-=${FLAG}`, `flags.-=${MODULE}`, "flags", "-=flags"].includes(key));
     if (touchesAllocation) {
         const data = options.ymgSkillAllocation;
         try {
-            if (!data || !same(foundry.utils.getProperty(foundry.utils.expandObject(changed), protectedRoot), data.replacement)) {
+            if (!data || !same(foundry.utils.getProperty(foundry.utils.expandObject(changed), replaceAllocationPath), data.replacement)) {
                 throw new Error("Edit skill choices through the proficiency allocator.");
             }
             checkSave(actor, data.replacement, data.expected, game.users.get(userId));
@@ -742,11 +790,35 @@ function actionReview(use) {
     return false;
 }
 
+const legacySkillLabels = {
+    cs_acr: "Acr", cs_ath: "Ath", cs_fin: "Fin", cs_inf: "Inf", cs_nat: "Nat", cs_per: "Per",
+    cs_prf: "Prf", cs_reg: "Reg", cs_soc: "Soc", cs_spl: "Spl", cs_ste: "Ste", cs_sur: "Sur",
+    cs_lin: "Lin", cs_craft: "Craft"
+};
+
+function labelUnregisteredSkills(actor) {
+    const skills = actor.system.skills;
+    if (!skills) return;
+    for (const [id, skill] of Object.entries(skills)) {
+        if (Object.hasOwn(pf1.config.skills, id)) continue;
+        if (!skill || typeof skill !== "object") {
+            delete skills[id];
+            continue;
+        }
+        if (typeof skill.name === "string" && skill.name.trim()) continue;
+        const label = legacySkillLabels[id];
+        skill.name = label ? `Legacy ${game.i18n.localize(`YMGPathfinder.CSSkill${label}`)}` : id;
+    }
+}
+
 function registerWrappers() {
     const actor = "pf1.documents.actor.ActorPF.prototype";
     libWrapper.register(MODULE, `${actor}._prepareClassSkills`, function (wrapped, ...args) {
         const value = wrapped(...args);
         project(this);
+        // PF1 sorts class-skill rows by name. Removed registry entries can
+        // still exist on NPCs or PCs using their original skill data.
+        labelUnregisteredSkills(this);
         return value;
     }, "WRAPPER");
     libWrapper.register(MODULE, `${actor}.rollSkill`, roll, "MIXED");
@@ -801,9 +873,10 @@ Hooks.once("ready", () => {
         roll: (actor, id, options) => actor.rollSkill(id, options),
         getRank,
         getUnlockRank,
-        preview: (actor, source) => {
+        getTrainingBreakdown: actor => applies(actor) && actor.isOwner ? trainingBreakdown(buildModel(actor)) : null,
+        preview: actor => {
             if (!game.user.isGM || !applies(actor)) throw new Error("Only the GM can preview a PC migration.");
-            return preview(actor, source);
+            return preview(actor);
         },
         saveAllocation: save,
         recordReview

@@ -1,7 +1,7 @@
 {
   "id": "ymg-pathfinder",
   "title": "YMG Pathfinder",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "compatibility": {
     "minimum": "11",
     "verified": "13"
@@ -39,7 +39,7 @@
     }
   ],
   "url": "https://github.com/ymgeva/ymg-pathfinder/",
-  "download": "https://github.com/ymgeva/ymg-pathfinder/releases/download/v0.1.3/ymg-pathfinder.zip",
+  "download": "https://github.com/ymgeva/ymg-pathfinder/releases/download/v0.1.4/ymg-pathfinder.zip",
   "manifest": "https://github.com/ymgeva/ymg-pathfinder/releases/latest/download/module.json",
   "esmodules": [
     "scripts/skill-proficiency.mjs"

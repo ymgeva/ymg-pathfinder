@@ -57,10 +57,31 @@ export function effectiveRanks(level, tier) {
     return { Untrained: 0, Trained: Math.ceil(level / 2), Expert: Math.ceil(3 * level / 4), Master: level }[tier];
 }
 
+export function permanentIntelligence(baseScore, sources) {
+    const highest = new Map();
+    for (const source of sources) {
+        if (!["enh", "inherent"].includes(source.type) || source.value <= 0) continue;
+        if ((highest.get(source.type)?.value ?? 0) < source.value) highest.set(source.type, source);
+    }
+    const breakdown = sources.map(source => ({
+        ...source, applied: source.value <= 0 || !["enh", "inherent"].includes(source.type) || highest.get(source.type) === source
+    }));
+    const score = breakdown.reduce((total, source) => total + (source.applied ? source.value : 0), baseScore);
+    return { baseScore, score, modifier: Math.floor((score - 10) / 2), sources: breakdown };
+}
+
+export function ordinaryTrainingBudget(level, base, intelligence, adjustment = 0, human = false) {
+    const classAndIntelligence = Math.max(1, base + intelligence);
+    const levelChoices = Math.min(4, Math.floor(level / 5));
+    const humanChoice = Number(human);
+    const allowed = Math.max(0, classAndIntelligence + levelChoices + adjustment + humanChoice);
+    return { classAndIntelligence, levelChoices, humanChoice, adjustment, allowed };
+}
+
 export function budgets(level, base, intelligence, adjustment = 0, human = false) {
     const unlocks = levels => levels.filter(unlock => unlock <= level).length;
     return {
-        ordinary: Math.max(0, Math.max(1, base + intelligence) + Math.min(4, Math.floor(level / 5)) + adjustment + Number(human)),
+        ordinary: ordinaryTrainingBudget(level, base, intelligence, adjustment, human).allowed,
         expert: unlocks(MODE_A_EXPERT),
         master: unlocks(MODE_A_MASTER),
         points: Math.ceil(level / 2),
@@ -138,7 +159,7 @@ export function validateAllocation(state, facts, catalog) {
         errors.push("A skill FCB purchase duplicates a tier or lacks its prerequisite.");
     }
     if (fcbUsed(state) > skillFcb) errors.push("Skill FCB purchases exceed the points assigned in favored classes.");
-    return { errors, limit };
+    return { errors, limit, training: ordinaryTrainingBudget(level, base, intelligence, adjustment, human) };
 }
 
 export function backgroundUpgradeLimits(level, masterUsed) {
