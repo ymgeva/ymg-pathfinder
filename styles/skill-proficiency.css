@@ -1,0 +1,127 @@
+.ymg-skill-proficiency {
+    display: flex;
+    flex: 1 1 0;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 0;
+    gap: 0.3rem;
+}
+
+.ymg-skill-proficiency > :not(.ymg-skill-scroll) {
+    flex: 0 0 auto;
+}
+
+.ymg-skill-proficiency .ymg-skill-scroll {
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--pf1-scrollbar-handle) var(--pf1-scrollbar-background);
+}
+
+.ymg-skill-toolbar,
+.ymg-skill-tabs,
+.ymg-skill-controls {
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+}
+
+.ymg-skill-tabs {
+    flex: 1;
+}
+
+.ymg-skill-proficiency .ymg-skill-tabs button {
+    flex: 1;
+    font-weight: bold;
+}
+
+.ymg-skill-tabs button[aria-pressed="true"] {
+    border-bottom: 2px solid var(--color-shadow-primary, #8b2626);
+    background: rgb(128 128 128 / 18%);
+}
+
+.ymg-skill-proficiency button {
+    width: auto;
+    min-width: max-content;
+}
+
+.ymg-skill-controls {
+    flex-wrap: wrap;
+    margin: 0.3rem 0;
+}
+
+.ymg-skill-proficiency .ymg-skill-controls input {
+    flex: 1 1 8rem;
+    width: auto;
+}
+
+.ymg-skill-counters {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0.3rem;
+    margin: 0;
+    text-align: center;
+}
+
+.ymg-skill-counters > div {
+    border: var(--pf1-border-groove, 1px solid currentColor);
+    border-radius: 4px;
+}
+
+.ymg-skill-counters dt {
+    font-weight: bold;
+    background: rgb(128 128 128 / 18%);
+}
+
+.ymg-skill-counters dd {
+    margin: 0;
+    font-variant-numeric: tabular-nums;
+}
+
+.ymg-skill-hint {
+    margin: 0.2rem 0 0;
+    font-size: 0.9em;
+}
+
+.ymg-skill-over-budget,
+.ymg-skill-error {
+    font-weight: bold;
+    color: var(--color-level-error, #821b1b);
+}
+
+.ymg-skill-table {
+    width: 100%;
+    margin: 0.2rem 0;
+}
+
+.ymg-skill-table :is(th, td) {
+    padding: 0.15rem 0.3rem;
+    text-align: center;
+}
+
+.ymg-skill-table tr > :first-child {
+    text-align: left;
+}
+
+.ymg-skill-table tbody th {
+    font-weight: normal;
+}
+
+.ymg-skill-table td:last-child button + button {
+    margin-inline-start: 0.2rem;
+}
+
+
+.ymg-skill-tier-controls {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.2rem;
+}
+
+.ymg-skill-table td > small {
+    display: block;
+}

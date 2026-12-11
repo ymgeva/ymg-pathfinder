@@ -1,278 +1,267 @@
+(() => {
+    const MODULE = "ymg-pathfinder";
+    const HISTORY = "eldritch-dissonance";
+    const OVERRIDE = "eldritch-dissonance_override";
+    const BYPASS = "bypassEldritchDissonance";
+    const historyPath = `flags.${MODULE}.${HISTORY}`;
 
-const FLAG_NAMESPACE = 'ymg-pathfinder';
-const ELDRITCH_DISSONANCE =   'eldritch-dissonance';
-const ELDRITCH_DISSONANCE_OVERRIDE =   'eldritch-dissonance_override';
+    // Each owned actor has its own spell-point pools and history. A synthetic
+    // token's UUID keeps its casts separate from its base actor.
+    const activeCasts = new Map();
+    const bypassRolls = new WeakSet();
+    const bypassDialogs = new WeakMap();
 
-Hooks.once('init', () => {
-
-    if (!game.modules.get('lib-wrapper')?.active) {
-        return ui.notifications.error("Eldritch Dissonance requires the 'libWrapper' module. Please install and activate it.");
+    function usesDissonance(spell) {
+        return spell?.type === "spell" && spell.actor && spell.useSpellPoints() &&
+            !spell.system.atWill && Number.isFinite(spell.spellLevel);
     }
 
-    // Wrap the getChargeCost method for spells
-    libWrapper.register('ymg-pathfinder', 'pf1.components.ItemAction.prototype.getChargeCost', function (wrapped, ...args) {
-        // Only intercept for spells
-        if (this.item.type !== 'spell') return wrapped(...args);
+    function castCount(spell) {
+        const count = spell.actor.getFlag(MODULE, HISTORY)?.[spell.id];
+        return Number.isSafeInteger(count) && count > 0 ? count : 0;
+    }
 
-        // Use custom logic to calculate spell cost
-        return getSpellPointsCost(this.actor, this.item);
-    }, 'MIXED');
+    function overridesDissonance(spell) {
+        return spell.getFlag(MODULE, OVERRIDE) === true;
+    }
 
-    libWrapper.register('ymg-pathfinder', 'pf1.actionUse.ActionUse.prototype.alterRollData', function (wrapped, ...args) {
-        if (this.item.type === 'spell' && args[0].bypassEldritchDissonance) {
-            foundry.utils.setProperty(this.item, "bypassEldritchDissonance", true);
+    function spellCost(spell, bypass = false) {
+        const level = spell.spellLevel;
+        if (level <= 0) return 0;
+        const base = level + 1;
+        if (bypass || overridesDissonance(spell)) return base;
+        const repeatCost = spell.spellbook.spellPreparationMode === "prepared" ? level : 1;
+        return base + repeatCost * castCount(spell);
+    }
+
+    function countUpdate(spell) {
+        return { [`${historyPath}.${spell.id}`]: castCount(spell) + 1 };
+    }
+
+    function withActorLock(actor, work) {
+        const locks = globalThis.navigator?.locks;
+        if (!locks) return work();
+        const key = `${MODULE}:spellpoints:${game.world.id}:${actor.uuid}`;
+        return locks.request(key, { ifAvailable: true }, lock => {
+            if (lock) return work();
+            ui.notifications.warn(`${actor.name} is already resolving a spell-point cast.`);
+        });
+    }
+
+    async function useSpell(wrapped, options, ...args) {
+        if (!usesDissonance(this) || this.spellLevel <= 0 || !this.actor.isOwner) {
+            return wrapped(options, ...args);
         }
 
-        return wrapped(...args);
-    }, 'MIXED');
+        const actor = this.actor;
+        if (activeCasts.has(actor.uuid)) {
+            ui.notifications.warn(`${actor.name} is already resolving a spell-point cast.`);
+            return;
+        }
 
-});
-
-// Hook that runs when Foundry is ready
-Hooks.on('ready',  async () => {
-    console.log("Eldritch Dissonance Module Loaded");
-
-    if (typeof pf1.components.ItemAction.prototype.getChargeCost === 'function') {
-        console.log("poopi getChargeCost exists on Item prototype");
-    } else {
-        console.log("poopi getChargeCost does NOT exist on Item prototype");
-    }
-
-    // Initialize Eldritch Dissonance data for all existing actors
-    for (const actor of game.actors) {
-        await initializeEldritchDissonance(actor);
-    }
-
-    // // Listen for spell casting events
-    // Hooks.on("pf1CreateActionUse", async (actionUse)  => {
-    //     if (actionUse.item.type !== 'spell')
-    //         return true
-    //     return handlePrecastSpell(actionUse);
-    // });
-
-    Hooks.on('renderActorSheet', async (app, html, data) => {
-        // Select all spell entries within the actor sheet
-        html.find('ol.item-list[data-type="spell"] li.item.flexrow').each((index, element) => {
-            const spellId = $(element).data('item-id'); // Get the spell ID from the 'data-item-id' attribute
-            if (getCastSpells(app.actor, spellId) > 0) {
-                // const resetButton = $(`<button type="button" class="reset-dissonance">Reset Dissonance</button>`);
-                const resetButton = $(`<button type="button" class="reset-dissonance">Reset Dissonance</button>`).css({
-                    'font-size': '0.75em',     // Smaller font size
-                    'margin-left': '5px',      // Small margin to separate from spell name
-                    'padding': '2px 5px',      // Adjust padding to reduce button size
-                    'max-width': '100px',      // Limit button width to prevent overlap
-                    'flex-shrink': 0,          // Prevent the button from shrinking too much
-                });
-                // Append the reset button inside the .item-name div, at the end
-                $(element).find('.item-name.rollable').append(resetButton);
-
-                // Bind the click event to the reset button
-                resetButton.on('click', async () => {
-                    await resetEldritchDissonance(app.actor, spellId);
-                });
+        return withActorLock(actor, async () => {
+            const cast = {
+                spell: this,
+                bypass: options?.options?.[BYPASS] === true,
+                count: !overridesDissonance(this),
+                actionless: !this.hasAction,
+                paid: false,
+                completed: false,
+            };
+            activeCasts.set(actor.uuid, cast);
+            try {
+                const result = await wrapped(options, ...args);
+                // A cast can complete without calling addCharges, for example
+                // when a macro explicitly sets the cost to zero.
+                if (cast.count && !cast.paid && (cast.completed || (cast.actionless && result && !result.reject))) {
+                    await actor.update(countUpdate(this));
+                }
+                return result;
+            } finally {
+                activeCasts.delete(actor.uuid);
             }
         });
-    });
+    }
 
-    Hooks.on("pf1PreActionUse", async (actionUse)  => {
-        if (actionUse.item.type !== 'spell')
-            return true
-        return await handleSpellCast(actionUse.actor, actionUse.item);
-    });
-
-    // Reset the spell list when the actor rests
-    Hooks.on('pf1ActorRest', async (actor, restData) =>  {
-        await resetSpellList(actor);
-    });
-
-    Hooks.on('renderItemSheet', (app, html, data) => {
-        // Only target spells
-        if (app.document.type !== "spell") return;
-
-        // Add checkbox for Eldritch Dissonance override
-        const eldritchDissonanceCheckbox = `
-        <div class="form-group">
-          <label>Eldritch Dissonance Override:</label>
-          <input type="checkbox" name="flags.${FLAG_NAMESPACE}.${ELDRITCH_DISSONANCE_OVERRIDE}" ${data.document.flags[FLAG_NAMESPACE]?.[ELDRITCH_DISSONANCE_OVERRIDE] ? 'checked' : ''}>
-        </div>`;
-
-        // Inject the checkbox into the spell settings form
-        html.find('.tab[data-tab="details"]').append(eldritchDissonanceCheckbox);
-    });
-
-    Hooks.on('renderAttackDialog', (app, html, data) => {
-        if (data.action.item.type !== 'spell') return;
-
-        let spellCost;
-        if (data.flags.bypassEldritchDissonance || false) {
-            spellCost = data.action.item.getDefaultChargeCost()
-
-        }
-        else {
-            spellCost = data.action.getChargeCost();
+    async function paySpellCharges(wrapped, value, ...args) {
+        const cast = activeCasts.get(this.actor?.uuid);
+        // PF1 sets totalChargeCost immediately before calling addCharges.
+        // Earlier script calls and manual pool changes use the native method.
+        const total = cast?.actionUse?.shared.totalChargeCost;
+        if (!cast || cast.spell !== this || cast.paid || !Number.isFinite(total) || !total || value !== -total) {
+            return wrapped(value, ...args);
         }
 
-        // Create a new form group for the spell cost
-        const costElement = $(`
-          <div class="form-group">
-            <label>Spell Cost</label>
-            <div class="form-fields">
-              <input type="text" value="${spellCost} SP" disabled>
-            </div>
-          </div>
-        `);
-        html.find("button[name='attack_full']").closest(".form-group").before(costElement);
-
-        current = getCastSpells(data.action.actor, data.action.item._id);
-        if (current > 0) {
-            const bypassCheckbox = $(`
-              <div class="form-group">
-                <label>Bypass Eldritch Dissonance</label>
-                <div class="form-fields">
-                  <input type="checkbox" name="bypassEldritchDissonance">
-                </div>
-              </div>
-            `);
-            costElement.after(bypassCheckbox);
-            const isBypassSet = app.flags?.bypassEldritchDissonance || false;
-            html.find(`input[type="checkbox"][name="bypassEldritchDissonance"]`).prop("checked", isBypassSet);
-            html.find(`input[type="checkbox"][name="bypassEldritchDissonance"]`).on("change", app._onToggleFlag.bind(app));
+        const available = this.charges;
+        if (value < 0 && available < -value) {
+            throw new Error(`Not enough spell points to cast ${this.name}.`);
         }
-        
-        app.setPosition({ height: 'auto' }); // Adjusts height automatically based on content
-    });
-});
-
-
-async function initializeEldritchDissonance(actor, force = false) {
-    const hasFlag = actor.getFlag(FLAG_NAMESPACE, ELDRITCH_DISSONANCE) !== undefined;
-    if (force || !hasFlag) {
-        await actor.unsetFlag(FLAG_NAMESPACE, ELDRITCH_DISSONANCE);
-        await new Promise(resolve => setTimeout(resolve, 100)); // 100ms delay
-        await actor.setFlag(FLAG_NAMESPACE, ELDRITCH_DISSONANCE, {"dummy": 0});
-        await new Promise(resolve => setTimeout(resolve, 100)); // 100ms delay
-    }
-    await actor.update({});
-}
-
-function handlePrecastSpell(actionUse) {
-    if (!actionUse) return true;
-
-    spellCost = getSpellPointsCost(actionUse.actor, actionUse.item);
-    if (spellCost < 0) {
-        return true;
+        const book = this.system.spellbook || "primary";
+        const changes = { [`system.attributes.spells.spellbooks.${book}.spellPoints.value`]: available + value };
+        if (cast.count) Object.assign(changes, countUpdate(this));
+        const updated = await this.actor.update(changes);
+        if (!updated) throw new Error(`Could not spend spell points for ${this.name}.`);
+        cast.paid = true;
+        return this;
     }
 
-    if (actionUse.item.spellbook.spellPoints.value < spellCost) {
-        ui.notifications.warn(`${actor.name} does not have enough spell points to cast ${spellName}. Required: ${spellCost}, Available: ${currentSpellPoints}`);
-        return false;
+    function actionCast(use) {
+        const cast = activeCasts.get(use.actor?.uuid);
+        return cast?.spell === use.item ? cast : undefined;
     }
 
-    actionUse.action.data.uses.spellPointCost = spellCost.toString();
-    return true;
-}
+    function renderCost(app, html) {
+        const use = app.actionUse;
+        const spell = use?.item;
+        if (!usesDissonance(spell)) return;
 
-function getCastSpells(actor, spellId) {
-    if (!actor) return -1;
-    let current = actor.getFlag(FLAG_NAMESPACE, ELDRITCH_DISSONANCE);    
-    const castSpells = current ? duplicate(current) : {};
-    return castSpells[spellId] || 0;
-}
+        const root = html?.querySelector ? html : html?.[0];
+        const form = root?.matches("form") ? root : root?.querySelector("form");
+        const submit = form?.querySelector('button[name="attack_full"]');
+        if (!submit || form.querySelector(".ymg-spell-cost")) return;
 
-function getSpellPointsCost(actor, spell) {
-    if (!actor || !spell) return -1;
+        const group = document.createElement("div");
+        group.className = "form-group ymg-spell-cost";
+        const label = document.createElement("label");
+        label.textContent = "Spell point cost";
+        const fields = document.createElement("div");
+        fields.className = "form-fields";
+        const amount = document.createElement("output");
+        amount.setAttribute("aria-live", "polite");
+        fields.append(amount);
+        group.append(label, fields);
 
-    const spellLevel = spell.spellLevel;
-    if (spellLevel === 0) {
-        return 0;
+        const explicitCost = use.shared.cost;
+        let bypass = bypassDialogs.get(app) ?? use.shared.useOptions?.[BYPASS] === true;
+        const updateCost = () => { amount.textContent = `${explicitCost ?? spellCost(spell, bypass)} SP`; };
+        if (explicitCost == null && spell.spellLevel > 0 && castCount(spell) && !overridesDissonance(spell)) {
+            const option = document.createElement("label");
+            const checkbox = document.createElement("input");
+            checkbox.type = "checkbox";
+            checkbox.name = BYPASS;
+            checkbox.checked = bypass;
+            checkbox.addEventListener("change", () => {
+                bypass = checkbox.checked;
+                bypassDialogs.set(app, bypass);
+                updateCost();
+            });
+            option.append(checkbox, " Bypass dissonance for this cast");
+            fields.append(option);
+        }
+        updateCost();
+        (submit.closest(".form-group") ?? submit).before(group);
+        app.setPosition({ height: "auto" });
     }
 
-    const spellName = spell.name;
-    const isOverride = spell.getFlag(FLAG_NAMESPACE, ELDRITCH_DISSONANCE_OVERRIDE) || spell.bypassEldritchDissonance;
-    if (isOverride) {
-        console.log("Eldritch: %s | cost: override", spellName);
-        return spellLevel + 1;
+    function renderSpellOverride(app, html) {
+        const spell = app.document ?? app.item;
+        if (spell?.type !== "spell") return;
+        const root = html?.querySelector ? html : html?.[0];
+        const details = root?.querySelector('.tab[data-tab="details"]');
+        if (!details || details.querySelector(".ymg-dissonance-override")) return;
+
+        const group = document.createElement("div");
+        group.className = "form-group ymg-dissonance-override";
+        const label = document.createElement("label");
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.name = `flags.${MODULE}.${OVERRIDE}`;
+        checkbox.checked = overridesDissonance(spell);
+        checkbox.disabled = !spell.isOwner || app.isEditable === false;
+        label.append(checkbox, " Ignore Eldritch Dissonance");
+        group.append(label);
+        details.append(group);
     }
 
-    const casterType = spell.spellbook.spellPreparationMode
-    let current = actor.getFlag(FLAG_NAMESPACE, ELDRITCH_DISSONANCE)
-    let castSpells = current ? duplicate(current) : {};
+    function renderSpellResets(app, html) {
+        const actor = app.actor ?? app.document;
+        if (!actor?.isOwner || app.isEditable === false || !actor.getFlag(MODULE, HISTORY)) return;
 
-    const spellId = spell._id;
-    let spellCount = castSpells[spellId] || 0;
-    let additionalCost = (casterType === 'prepared') ? spellLevel * spellCount : spellCount;
-
-    let spellCost = 1 + spellLevel + additionalCost;
-
-    console.log("Eldritch: %s | cost: %d", spellName, spellCost);
-    return spellCost;
-}
-
-/**
- * Handles the spell casting logic, calculating spell point costs and updating the actor's data.
- * @param {Actor} actor - The actor casting the spell.
- * @param {Object} spell - The spell being cast.
- */
-async function handleSpellCast(actor, spell) {
-
-    if (!actor || !spell) return true;
-    const spellLevel = spell.spellLevel;
-    if (spellLevel === 0) {
-        return true;
+        const root = html?.querySelector ? html : html?.[0];
+        for (const row of root?.querySelectorAll('[data-type="spell"] [data-item-id]') ?? []) {
+            const spell = actor.items.get(row.dataset.itemId);
+            const itemName = row.querySelector(".item-name");
+            if (!itemName || !usesDissonance(spell) || !castCount(spell) || row.querySelector(".ymg-dissonance-reset")) continue;
+            const reset = document.createElement("button");
+            reset.className = "ymg-dissonance-reset";
+            reset.type = "button";
+            reset.textContent = "Reset Dissonance";
+            reset.title = `Reset dissonance for ${spell.name}`;
+            reset.addEventListener("click", async event => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (activeCasts.has(actor.uuid)) {
+                    ui.notifications.warn(`${actor.name} is already resolving a spell-point cast.`);
+                    return;
+                }
+                try {
+                    await withActorLock(actor, async () => {
+                        await actor.update({ [`${historyPath}.-=${spell.id}`]: null });
+                        app.render();
+                    });
+                } catch (error) {
+                    ui.notifications.error(`Could not reset dissonance for ${spell.name}.`);
+                    console.error(error);
+                }
+            });
+            itemName.append(reset);
+        }
     }
 
-    isOverride = spell.getFlag(FLAG_NAMESPACE, ELDRITCH_DISSONANCE_OVERRIDE)
-    if (isOverride) {
-        return true;
-    }
+    Hooks.once("init", () => {
+        if (game.system.id !== "pf1" || !game.modules.get("lib-wrapper")?.active) return;
+        const action = "pf1.components.ItemAction.prototype";
+        const actionUse = "pf1.actionUse.ActionUse.prototype";
+        const spell = "pf1.documents.item.ItemSpellPF.prototype";
+        const returnsRoll = typeof pf1.components.ItemAction.prototype.getChargeCostSync === "function";
 
-    foundry.utils.setProperty(spell, "bypassEldritchDissonance", false);
+        libWrapper.register(MODULE, "pf1.documents.item.ItemPF.prototype.use", useSpell, "MIXED");
+        libWrapper.register(MODULE, `${spell}.addCharges`, paySpellCharges, "MIXED");
+        libWrapper.register(MODULE, `${spell}.getDefaultChargeCost`, function (wrapped, ...args) {
+            if (!usesDissonance(this)) return wrapped(...args);
+            return spellCost(this, activeCasts.get(this.actor.uuid)?.bypass);
+        }, "MIXED");
 
-    const spellId = spell._id;
-    let current = await actor.getFlag(FLAG_NAMESPACE, ELDRITCH_DISSONANCE);
-    let castSpells = current ? duplicate(current) : {};
-    let spellCount = castSpells[spellId] || 0;
-    castSpells[spellId] = spellCount + 1;
-    await actor.setFlag(FLAG_NAMESPACE, ELDRITCH_DISSONANCE, castSpells);
-    return true;
-}
+        libWrapper.register(MODULE, `${action}.getChargeCost`, function (wrapped, options = {}, ...args) {
+            if (!usesDissonance(this.item)) return wrapped(options, ...args);
+            const cost = spellCost(this.item, options.rollData && bypassRolls.has(options.rollData));
+            if (!returnsRoll) return cost;
+            return pf1.dice.RollPF.safeRoll(String(cost));
+        }, "MIXED");
 
-/**
- * Resets the list of cast spells for an actor, typically called during a rest.
- * @param {Actor} actor - The actor whose spell list is to be reset.
- */
-async function resetSpellList(actor) {
-    if (!actor) return;
-    await initializeEldritchDissonance(actor, true);
-    ui.notifications.info(`${actor.name}'s list of cast spells has been reset.`);
-}
+        if (returnsRoll) {
+            libWrapper.register(MODULE, `${action}.getChargeCostSync`, function (wrapped, ...args) {
+                if (!usesDissonance(this.item)) return wrapped(...args);
+                // Native readiness checks should still offer the dialog if a
+                // caster can afford the base cost by choosing the bypass.
+                return pf1.dice.RollPF.safeRollSync(String(spellCost(this.item, true)));
+            }, "MIXED");
+        }
 
-async function resetEldritchDissonance(actor, spellId) {
-    // Get the current Eldritch Dissonance data for the actor
-    const current = await actor.getFlag(FLAG_NAMESPACE, ELDRITCH_DISSONANCE);
-    let castSpells = current ? duplicate(current) : {};
+        libWrapper.register(MODULE, `${actionUse}.prepareChargeCost`, function (wrapped, ...args) {
+            const bypass = this.formData?.[BYPASS] ?? this.shared.useOptions?.[BYPASS];
+            if (bypass === true && this.shared.rollData) bypassRolls.add(this.shared.rollData);
+            return wrapped(...args);
+        }, "WRAPPER");
 
-    // Get the spell by its ID
-    const spell = actor.items.get(spellId);
-
-    if (spell) {
-        const spellName = spell.name;
-
-        // Reset the spell's dissonance count
-        if (castSpells[spellId] !== undefined) {
-            delete castSpells[spellId];
-
-            await initializeEldritchDissonance(actor, true);
-            await new Promise(resolve => setTimeout(resolve, 100)); // 100ms delay
-
-            if (Object.keys(castSpells).length > 0) {
-                await actor.setFlag(FLAG_NAMESPACE, ELDRITCH_DISSONANCE, castSpells);
-                await new Promise(resolve => setTimeout(resolve, 100)); // 100ms delay
+        Hooks.on("pf1CreateActionUse", use => {
+            const cast = actionCast(use);
+            if (cast) cast.actionUse = use;
+        });
+        Hooks.on("pf1PostActionUse", use => {
+            const cast = actionCast(use);
+            if (cast) cast.completed = true;
+        });
+        Hooks.on("pf1PreActorRest", (actor, options, updates) => {
+            if (!options.restoreDailyUses || !actor.getFlag(MODULE, HISTORY)) return;
+            if (activeCasts.has(actor.uuid)) {
+                ui.notifications.warn(`${actor.name} is already resolving a spell-point cast.`);
+                return false;
             }
-            ui.notifications.info(`${spellName}'s Eldritch Dissonance count has been reset.`);
-            actor.sheet.render(true);
-        } else {
-            ui.notifications.warn(`${spellName} has no Eldritch Dissonance to reset.`);
-        }
-    }
-}
+            foundry.utils.setProperty(updates, `flags.${MODULE}.-=${HISTORY}`, null);
+        });
+        Hooks.on("renderAttackDialog", renderCost);
+        Hooks.on("renderItemSheet", renderSpellOverride);
+        Hooks.on("renderActorSheet", renderSpellResets);
+    });
+})();

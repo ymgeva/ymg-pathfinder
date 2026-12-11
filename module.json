@@ -1,10 +1,10 @@
 {
   "id": "ymg-pathfinder",
   "title": "YMG Pathfinder",
-  "version": "0.0.7",
+  "version": "0.1.3",
   "compatibility": {
     "minimum": "11",
-    "verified": "11"
+    "verified": "13"
   },
   "authors": [
     {
@@ -20,11 +20,16 @@
           "minimum": "10.0"
         }
       }
+    ],
+    "requires": [
+      {
+        "id": "lib-wrapper",
+        "type": "module"
+      }
     ]
   },
   "scripts": [
-    "scripts/spellpoints.js",
-    "scripts/consolidated_skills.js"
+    "scripts/spellpoints.js"
   ],
   "languages": [
     {
@@ -34,6 +39,12 @@
     }
   ],
   "url": "https://github.com/ymgeva/ymg-pathfinder/",
-  "download": "https://github.com/ymgeva/ymg-pathfinder/releases/latest/download/ymg-pathfinder.zip",
-  "manifest": "https://github.com/ymgeva/ymg-pathfinder/releases/latest/download/module.json"
+  "download": "https://github.com/ymgeva/ymg-pathfinder/releases/download/v0.1.3/ymg-pathfinder.zip",
+  "manifest": "https://github.com/ymgeva/ymg-pathfinder/releases/latest/download/module.json",
+  "esmodules": [
+    "scripts/skill-proficiency.mjs"
+  ],
+  "styles": [
+    "styles/skill-proficiency.css"
+  ]
 }
