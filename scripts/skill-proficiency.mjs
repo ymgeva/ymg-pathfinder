@@ -211,7 +211,9 @@ function preview(actor) {
         }
     }
     const items = Array.from(actor.items).flatMap(item => {
-        const references = findReferences(item._source.system);
+        const references = findReferences(item._source.system)
+            .map(({ path, ids }) => ({ path, ids: ids.filter(id => !id.startsWith("cs_")) }))
+            .filter(reference => reference.ids.length > 0);
         return references.length ? [{ id: item.id, name: item.name, references }] : [];
     });
     const classSources = actor.items.filter(item => ["class", "race", "feat"].includes(item.type))
@@ -585,13 +587,10 @@ function gmAllocation(actor, model, view, render) {
     return details;
 }
 
-function gmSkillReview(app, actor, model) {
-    const wrapper = element("div");
-    const issues = preview(actor).items;
-    if (issues.length) wrapper.append(element("p", `${issues.length} item(s) reference legacy skills. Review them in Edit skills → GM adjustments and PF1 review.`));
+function gmMagicItemReview(app, actor, model) {
     const magicItems = actor.items.filter(item => item.type === "consumable" &&
         ["wand", "staff", "scroll"].includes(item.system.subType) && item.actions?.size);
-    if (!magicItems.length) return wrapper;
+    if (!magicItems.length) return null;
 
     const review = element("details");
     review.append(element("summary", "Magic item eligibility"));
@@ -611,8 +610,7 @@ function gmSkillReview(app, actor, model) {
         }));
         review.append(line);
     }
-    if (review.childElementCount > 1) wrapper.append(review);
-    return wrapper;
+    return review.childElementCount > 1 ? review : null;
 }
 
 function renderSheet(app, html) {
@@ -687,7 +685,10 @@ function renderSheet(app, html) {
             if (breakdown) scroller.append(breakdown);
         }
         if (game.user.isGM && draft) scroller.append(gmAllocation(actor, model, view, render));
-        if (game.user.isGM && !draft && !background) scroller.append(gmSkillReview(app, actor, model));
+        if (game.user.isGM && !draft && !background) {
+            const magicItems = gmMagicItemReview(app, actor, model);
+            if (magicItems) scroller.append(magicItems);
+        }
         if (background && editable && !view.specialtyOpen) {
             scroller.append(button("Add skill", () => {
                 startDraft();
