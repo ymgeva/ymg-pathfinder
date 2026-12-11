@@ -1,7 +1,7 @@
 import {
     ADVENTURE, BACKGROUND, BACKGROUND_PICKS, BACKGROUND_UPGRADES, FCB_COST, FREE, KNOWLEDGE, MERGED, MODE_A_EXPERT, MODE_A_MASTER, RETIRED,
-    backgroundUpgradeLimits, effectiveRanks, emptyAllocation, fcbPurchases, fcbUsed, legacyFormulaIds, movePerformUpgrades, normalizeSkillId, permanentIntelligence, resolveId,
-    setFcbPurchase, setSkillTier, skillTier, validateAllocation
+    backgroundUpgradeLimits, effectiveRanks, emptyAllocation, fcbPurchases, fcbUsed, legacyFormulaIds, movePerformUpgrades, normalizeSkillId, permanentIntelligence, releaseFcbExpertSlots, resolveId,
+    setFcbPurchase, setSkillTier, skillTier, validSkillChoices, validateAllocation
 } from "./skill-proficiency-rules.mjs";
 
 const MODULE = "ymg-pathfinder";
@@ -23,8 +23,8 @@ function applies(actor) {
 }
 
 function stateFor(actor) {
-    return movePerformUpgrades(foundry.utils.deepClone(actor.getFlag(MODULE, FLAG) ??
-        { ...emptyAllocation(), mode: game.settings.get(MODULE, SETTINGS.mode) }));
+    return releaseFcbExpertSlots(movePerformUpgrades(foundry.utils.deepClone(actor.getFlag(MODULE, FLAG) ??
+        { ...emptyAllocation(), mode: game.settings.get(MODULE, SETTINGS.mode) })));
 }
 
 function intelligenceFor(actor) {
@@ -123,9 +123,11 @@ function project(actor) {
         activeModels.delete(actor);
         return;
     }
+    const selected = model.errors.length
+        ? validSkillChoices(model.state, model.facts, model.catalog, model.mode) : model.state;
     const projected = { ...model.groups };
     for (const skill of Object.values(model.catalog)) {
-        const tier = skillTier(skill.id, model.state, !model.errors.length);
+        const tier = skillTier(skill.id, selected);
         const record = { ...skill, tier, rank: effectiveRanks(model.facts.level, tier), mod: 0 };
         if (skill.category) projected[skill.category].subSkills[skill.id.split(".")[1]] = record;
         else projected[skill.id] = { ...projected[skill.id], ...record };
@@ -159,14 +161,8 @@ function roll(wrapper, id, options = {}) {
 
     const skill = this.getSkillInfo(result.id);
     const everyday = options.task === "everydayRecall" && KNOWLEDGE.includes(result.id) && !skill.rank;
-    if (everyday && !game.user.isGM) {
-        return warnResult({ status: "permission", id, message: "Ask the GM to run this everyday recall check." });
-    }
     if (!skill.rank && (skill.rt || options.task === "spellcraft") && !everyday && !options.abilityException) {
         return warnResult({ status: "untrained", id: result.id, message: "This check requires training." });
-    }
-    if (options.abilityException && !game.user.isGM) {
-        return warnResult({ status: "permission", id, message: "Ask the GM to verify the ability that allows this check." });
     }
     const bonus = everyday ? [
         options.bonus, `${effectiveRanks(activeModels.get(this).facts.level, "Trained")}[Everyday recall]`
@@ -469,7 +465,7 @@ function skillTable(actor, model, draft, background, onTier, onFcb) {
         row.append(element("td", info.mod >= 0 ? `+${info.mod}` : info.mod));
         const controls = row.insertCell();
         controls.append(button("Roll", () => actor.rollSkill(skill.id)));
-        if (game.user.isGM && KNOWLEDGE.includes(skill.id) && !info.rank) {
+        if (KNOWLEDGE.includes(skill.id) && !info.rank) {
             controls.append(button("Everyday recall", () => actor.rollSkill(skill.id, { task: "everydayRecall" })));
         }
     }
@@ -587,32 +583,6 @@ function gmAllocation(actor, model, view, render) {
     return details;
 }
 
-function gmMagicItemReview(app, actor, model) {
-    const magicItems = actor.items.filter(item => item.type === "consumable" &&
-        ["wand", "staff", "scroll"].includes(item.system.subType) && item.actions?.size);
-    if (!magicItems.length) return null;
-
-    const review = element("details");
-    review.append(element("summary", "Magic item eligibility"));
-    for (const item of magicItems) for (const action of item.actions.values()) {
-        if (!item.system.identified && !game.user.isGM) continue;
-        const approved = model.state.grandfathered.some(record => record.itemId === item.id &&
-            record.actionId === action.id && record.prerequisite === "activation-eligibility" &&
-            (!record.expires || record.expires > Date.now()));
-        if (approved) continue;
-        const line = element("div", undefined, { class: "ymg-skill-controls" });
-        const reason = element("input", undefined, { type: "text", placeholder: "Spell list or specific exception",
-            "aria-label": `Eligibility for ${item.name}: ${action.name}` });
-        line.append(element("span", `${item.name} · ${action.name}`), reason, button("Record eligibility", async () => {
-            await recordReview(actor, { itemId: item.id, actionId: action.id,
-                prerequisite: "activation-eligibility", reason: reason.value });
-            app.render();
-        }));
-        review.append(line);
-    }
-    return review.childElementCount > 1 ? review : null;
-}
-
 function renderSheet(app, html) {
     const actor = app.actor ?? app.document;
     if (!applies(actor)) return;
@@ -685,10 +655,6 @@ function renderSheet(app, html) {
             if (breakdown) scroller.append(breakdown);
         }
         if (game.user.isGM && draft) scroller.append(gmAllocation(actor, model, view, render));
-        if (game.user.isGM && !draft && !background) {
-            const magicItems = gmMagicItemReview(app, actor, model);
-            if (magicItems) scroller.append(magicItems);
-        }
         if (background && editable && !view.specialtyOpen) {
             scroller.append(button("Add skill", () => {
                 startDraft();
@@ -737,21 +703,6 @@ function actorUpdate(actor, changed, options, userId) {
             return false;
         }
     }
-    if (Object.keys(flattened).some(key => key === "system.skills" || key.startsWith("system.skills."))) {
-        ui.notifications.warn("Edit skills in the proficiency allocator. This update would change the original PF1 skills.");
-        return false;
-    }
-}
-
-function canActivate(actor, item, action) {
-    if (item.type !== "consumable" || !["wand", "staff", "scroll"].includes(item.system.subType)) return true;
-    const entry = actor.getFlag(MODULE, FLAG)?.grandfathered?.find(record =>
-        record.itemId === item.id && record.actionId === action.id && record.prerequisite === "activation-eligibility" &&
-        (!record.expires || record.expires > Date.now()));
-    if (entry) return true;
-    warnResult({ status: "review-required", id: item.name,
-        message: "The GM must record spell-list eligibility or a specific class or item exception for this action." });
-    return false;
 }
 
 async function recordReview(actor, { itemId, actionId, prerequisite, skillId, reason, minutes } = {}) {
@@ -761,7 +712,6 @@ async function recordReview(actor, { itemId, actionId, prerequisite, skillId, re
         (minutes !== undefined && (!Number.isFinite(minutes) || minutes <= 0))) {
         throw new Error("Select the affected item and action or entry, then document the verified rule.");
     }
-    if (prerequisite === "activation-eligibility" && !actionId) throw new Error("Activation approval requires an action.");
     const state = stateFor(actor);
     state.grandfathered = state.grandfathered.filter(entry => entry.itemId !== itemId ||
         entry.actionId !== actionId || entry.prerequisite !== prerequisite || entry.skillId !== skillId);
@@ -770,12 +720,11 @@ async function recordReview(actor, { itemId, actionId, prerequisite, skillId, re
     await save(actor, state, state.revision);
 }
 
-function actionReview(use) {
-    if (!activeModels.has(use.actor) || !applies(use.actor)) return true;
+function warnAboutLegacyAction(use) {
+    if (!activeModels.has(use.actor) || !applies(use.actor)) return;
     const item = use.item;
     const action = use.action;
-    if (!item || !action) return true;
-    if (!canActivate(use.actor, item, action)) return false;
+    if (!item || !action) return;
     const source = action.toObject?.() ?? action;
     const actionRefs = findReferences(source).filter(entry => !/^description/.test(entry.path));
     const prerequisites = findReferences(item._source.system).filter(entry => /prereq|require/.test(entry.path.toLowerCase()));
@@ -785,10 +734,9 @@ function actionReview(use) {
     const unresolved = refs.filter(entry => !overrides.some(record =>
         record.itemId === item.id && record.prerequisite === entry.path &&
         (!record.actionId || record.actionId === action.id) && (!record.expires || record.expires > Date.now())));
-    if (!unresolved.length) return true;
+    if (!unresolved.length) return;
     warnResult({ status: "review-required", id: item.name,
-        message: `Ask the GM to review ${unresolved.map(entry => entry.path).join(", ")} before activating this item.` });
-    return false;
+        message: `Ask the GM to review ${unresolved.map(entry => entry.path).join(", ")} This item references a retired skill.` });
 }
 
 const legacySkillLabels = {
@@ -829,10 +777,6 @@ function registerWrappers() {
         const result = resolvedSkill(this, id);
         if (result.status === "ok") return wrapped(result.id, options);
         return { ...result, name: id, fullName: id, reviewRequired: true };
-    }, "MIXED");
-    libWrapper.register(MODULE, "pf1.actionUse.ActionUse.prototype.process", function (wrapped, ...args) {
-        if (!actionReview(this)) return Promise.resolve();
-        return wrapped(...args);
     }, "MIXED");
     libWrapper.register(MODULE, "pf1.components.ItemChange.prototype.getTargets", function (wrapped, actor) {
         if (activeModels.has(actor) && applies(actor) && legacyFormulaIds(this.formula).length) return [];
@@ -884,6 +828,7 @@ Hooks.once("ready", () => {
     } };
 });
 
+Hooks.on("pf1CreateActionUse", warnAboutLegacyAction);
 Hooks.on("preUpdateActor", actorUpdate);
 Hooks.on("preUpdateActorDelta", (delta, changed, options, userId) => actorUpdate(delta.syntheticActor, changed, options, userId));
 Hooks.on("renderActorSheet", renderSheet);

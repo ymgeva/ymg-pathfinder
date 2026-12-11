@@ -8,7 +8,9 @@
     // Each owned actor has its own spell-point pools and history. A synthetic
     // token's UUID keeps its casts separate from its base actor.
     const activeCasts = new Map();
-    const bypassRolls = new WeakSet();
+    const actionCasts = new WeakMap();
+    const payments = new Map();
+    const castQuotes = new WeakMap();
     const bypassDialogs = new WeakMap();
 
     function usesDissonance(spell) {
@@ -38,76 +40,97 @@
         return { [`${historyPath}.${spell.id}`]: castCount(spell) + 1 };
     }
 
-    function withActorLock(actor, work) {
-        const locks = globalThis.navigator?.locks;
-        if (!locks) return work();
+    function settle(actor, work) {
         const key = `${MODULE}:spellpoints:${game.world.id}:${actor.uuid}`;
-        return locks.request(key, { ifAvailable: true }, lock => {
-            if (lock) return work();
-            ui.notifications.warn(`${actor.name} is already resolving a spell-point cast.`);
-        });
+        const locks = globalThis.navigator?.locks;
+        if (locks) return locks.request(key, work);
+        const previous = payments.get(key) ?? Promise.resolve();
+        const pending = previous.then(work, work);
+        payments.set(key, pending);
+        const clear = () => { if (payments.get(key) === pending) payments.delete(key); };
+        pending.then(clear, clear);
+        return pending;
     }
 
-    async function useSpell(wrapped, options, ...args) {
-        if (!usesDissonance(this) || this.spellLevel <= 0 || !this.actor.isOwner) {
-            return wrapped(options, ...args);
-        }
+    function castKey(spell) {
+        return `${spell.actor.uuid}:${spell.id}`;
+    }
 
-        const actor = this.actor;
-        if (activeCasts.has(actor.uuid)) {
-            ui.notifications.warn(`${actor.name} is already resolving a spell-point cast.`);
-            return;
-        }
+    function tracksCast(spell) {
+        return usesDissonance(spell) && spell.spellLevel > 0 && spell.actor.isOwner;
+    }
 
-        return withActorLock(actor, async () => {
-            const cast = {
-                spell: this,
-                bypass: options?.options?.[BYPASS] === true,
-                count: !overridesDissonance(this),
-                actionless: !this.hasAction,
-                paid: false,
-                completed: false,
-            };
-            activeCasts.set(actor.uuid, cast);
-            try {
-                const result = await wrapped(options, ...args);
-                // A cast can complete without calling addCharges, for example
-                // when a macro explicitly sets the cost to zero.
-                if (cast.count && !cast.paid && (cast.completed || (cast.actionless && result && !result.reject))) {
-                    await actor.update(countUpdate(this));
-                }
-                return result;
-            } finally {
-                activeCasts.delete(actor.uuid);
+    async function trackCast(spell, cast, use) {
+        const key = castKey(spell);
+        const casts = activeCasts.get(key) ?? new Set();
+        activeCasts.set(key, casts);
+        casts.add(cast);
+        try {
+            const result = await use();
+            // PF1 skips addCharges for action-based casts with an explicit zero cost.
+            if (cast.completed && !cast.claimed && !overridesDissonance(spell)) {
+                await settle(spell.actor, () => spell.actor.update(countUpdate(spell)));
             }
+            return result;
+        } finally {
+            casts.delete(cast);
+            if (casts.size === 0) activeCasts.delete(key);
+        }
+    }
+
+    function processSpellAction(wrapped, ...args) {
+        if (!tracksCast(this.item)) return wrapped(...args);
+        const cast = { use: this };
+        actionCasts.set(this, cast);
+        return trackCast(this.item, cast, () => wrapped(...args));
+    }
+
+    function useActionlessSpell(wrapped, options, ...args) {
+        if (!tracksCast(this) || this.hasAction) return wrapped(options, ...args);
+        const bypass = options?.options?.[BYPASS] === true;
+        const explicit = options?.cost != null;
+        const base = spellCost(this, bypass);
+        const cast = { bypass, explicit, base, total: options?.cost ?? base };
+        return trackCast(this, cast, () => wrapped({ ...options, cost: cast.total }, ...args));
+    }
+
+    function paySpellCharges(wrapped, value, ...args) {
+        if (!tracksCast(this)) return wrapped(value, ...args);
+        const casts = Array.from(activeCasts.get(castKey(this)) ?? []);
+        // PF1 sets totalChargeCost immediately before invoking addCharges,
+        // after dialog and script cancellation points.
+        const cast = casts.find(entry => !entry.claimed && entry.use?.shared.totalChargeCost === -value) ??
+            casts.find(entry => !entry.claimed && !entry.use && entry.total === -value);
+        if (!cast) return wrapped(value, ...args);
+        cast.claimed = true;
+        return settle(this.actor, async () => {
+            const shared = cast.use?.shared;
+            const quote = shared ? castQuotes.get(shared.rollData) : cast;
+            const charge = shared?.action;
+            const perAttack = charge?.uses?.perAttack ?? charge?.data?.uses?.perAttack;
+            const count = perAttack ? shared.attacks.length : 1;
+            const difference = quote && !quote.explicit ? spellCost(this, quote.bypass) - quote.base : 0;
+            const cost = -value + difference * count;
+            const available = this.charges;
+            if (cost > available) {
+                ui.notifications.warn(`Not enough spell points to cast ${this.name}. Required: ${cost} SP, available: ${available} SP.`);
+                throw new Error(`Not enough spell points to cast ${this.name}.`);
+            }
+            const countThisCast = !overridesDissonance(this);
+            const book = this.system.spellbook || "primary";
+            const changes = {};
+            if (cost) changes[`system.attributes.spells.spellbooks.${book}.spellPoints.value`] = available - cost;
+            if (countThisCast) Object.assign(changes, countUpdate(this));
+            if (Object.keys(changes).length && !await this.actor.update(changes)) {
+                throw new Error(`Could not spend spell points for ${this.name}.`);
+            }
+            if (shared && difference) {
+                shared.totalChargeCost = cost;
+                shared.rollData.chargeCost += difference;
+                if (perAttack) for (const attack of shared.attacks) attack.chargeCost += difference;
+            }
+            return this;
         });
-    }
-
-    async function paySpellCharges(wrapped, value, ...args) {
-        const cast = activeCasts.get(this.actor?.uuid);
-        // PF1 sets totalChargeCost immediately before calling addCharges.
-        // Earlier script calls and manual pool changes use the native method.
-        const total = cast?.actionUse?.shared.totalChargeCost;
-        if (!cast || cast.spell !== this || cast.paid || !Number.isFinite(total) || !total || value !== -total) {
-            return wrapped(value, ...args);
-        }
-
-        const available = this.charges;
-        if (value < 0 && available < -value) {
-            throw new Error(`Not enough spell points to cast ${this.name}.`);
-        }
-        const book = this.system.spellbook || "primary";
-        const changes = { [`system.attributes.spells.spellbooks.${book}.spellPoints.value`]: available + value };
-        if (cast.count) Object.assign(changes, countUpdate(this));
-        const updated = await this.actor.update(changes);
-        if (!updated) throw new Error(`Could not spend spell points for ${this.name}.`);
-        cast.paid = true;
-        return this;
-    }
-
-    function actionCast(use) {
-        const cast = activeCasts.get(use.actor?.uuid);
-        return cast?.spell === use.item ? cast : undefined;
     }
 
     function renderCost(app, html) {
@@ -190,12 +213,8 @@
             reset.addEventListener("click", async event => {
                 event.preventDefault();
                 event.stopPropagation();
-                if (activeCasts.has(actor.uuid)) {
-                    ui.notifications.warn(`${actor.name} is already resolving a spell-point cast.`);
-                    return;
-                }
                 try {
-                    await withActorLock(actor, async () => {
+                    await settle(actor, async () => {
                         await actor.update({ [`${historyPath}.-=${spell.id}`]: null });
                         app.render();
                     });
@@ -215,16 +234,22 @@
         const spell = "pf1.documents.item.ItemSpellPF.prototype";
         const returnsRoll = typeof pf1.components.ItemAction.prototype.getChargeCostSync === "function";
 
-        libWrapper.register(MODULE, "pf1.documents.item.ItemPF.prototype.use", useSpell, "MIXED");
+        libWrapper.register(MODULE, "pf1.documents.item.ItemPF.prototype.use", useActionlessSpell, "MIXED");
+        libWrapper.register(MODULE, `${actionUse}.process`, processSpellAction, "WRAPPER");
+        libWrapper.register(MODULE, "pf1.documents.actor.ActorPF.prototype.performRest", function (wrapped, options, ...args) {
+            if (options?.restoreDailyUses === false) return wrapped(options, ...args);
+            return settle(this, () => wrapped(options, ...args));
+        }, "WRAPPER");
         libWrapper.register(MODULE, `${spell}.addCharges`, paySpellCharges, "MIXED");
         libWrapper.register(MODULE, `${spell}.getDefaultChargeCost`, function (wrapped, ...args) {
             if (!usesDissonance(this)) return wrapped(...args);
-            return spellCost(this, activeCasts.get(this.actor.uuid)?.bypass);
+            return spellCost(this);
         }, "MIXED");
 
         libWrapper.register(MODULE, `${action}.getChargeCost`, function (wrapped, options = {}, ...args) {
             if (!usesDissonance(this.item)) return wrapped(options, ...args);
-            const cost = spellCost(this.item, options.rollData && bypassRolls.has(options.rollData));
+            const quote = options.rollData && castQuotes.get(options.rollData);
+            const cost = quote?.base ?? spellCost(this.item);
             if (!returnsRoll) return cost;
             return pf1.dice.RollPF.safeRoll(String(cost));
         }, "MIXED");
@@ -239,25 +264,21 @@
         }
 
         libWrapper.register(MODULE, `${actionUse}.prepareChargeCost`, function (wrapped, ...args) {
-            const bypass = this.formData?.[BYPASS] ?? this.shared.useOptions?.[BYPASS];
-            if (bypass === true && this.shared.rollData) bypassRolls.add(this.shared.rollData);
+            if (usesDissonance(this.item) && this.shared.rollData) {
+                const bypass = (this.formData?.[BYPASS] ?? this.shared.useOptions?.[BYPASS]) === true;
+                castQuotes.set(this.shared.rollData, {
+                    bypass, base: spellCost(this.item, bypass), explicit: this.shared.cost != null
+                });
+            }
             return wrapped(...args);
         }, "WRAPPER");
 
-        Hooks.on("pf1CreateActionUse", use => {
-            const cast = actionCast(use);
-            if (cast) cast.actionUse = use;
-        });
         Hooks.on("pf1PostActionUse", use => {
-            const cast = actionCast(use);
+            const cast = actionCasts.get(use);
             if (cast) cast.completed = true;
         });
         Hooks.on("pf1PreActorRest", (actor, options, updates) => {
             if (!options.restoreDailyUses || !actor.getFlag(MODULE, HISTORY)) return;
-            if (activeCasts.has(actor.uuid)) {
-                ui.notifications.warn(`${actor.name} is already resolving a spell-point cast.`);
-                return false;
-            }
             foundry.utils.setProperty(updates, `flags.${MODULE}.-=${HISTORY}`, null);
         });
         Hooks.on("renderAttackDialog", renderCost);

@@ -32,9 +32,27 @@ export function fcbPurchases(state, id) {
     return FCB_KEYS.filter(tier => fcbChoices(state, tier).includes(id));
 }
 
+export function releaseFcbExpertSlots(state) {
+    const promoted = fcbChoices(state, "Master");
+    const released = Array.isArray(state.expert) && Array.isArray(promoted)
+        ? state.expert.filter(id => promoted.includes(id)) : [];
+    if (!released.length) return state;
+    return {
+        ...state,
+        expert: state.expert.filter(id => !released.includes(id)),
+        fcbReleasedExpert: [...new Set([...(state.fcbReleasedExpert ?? []), ...released])]
+    };
+}
+
 export function setFcbPurchase(state, id, tier) {
     const bought = fcbChoices(state, tier);
-    return { ...state, fcb: { ...state.fcb, [tier]: bought.includes(id) ? bought.filter(choice => choice !== id) : [...bought, id] } };
+    const refund = bought.includes(id);
+    const next = { ...state, fcb: { ...state.fcb, [tier]: refund ? bought.filter(choice => choice !== id) : [...bought, id] } };
+    if (tier === "Master" && refund && state.fcbReleasedExpert?.includes(id)) {
+        next.fcbReleasedExpert = state.fcbReleasedExpert.filter(choice => choice !== id);
+        next.expert = [...state.expert, id];
+    }
+    return releaseFcbExpertSlots(next);
 }
 
 export const emptyAllocation = () => ({
@@ -108,8 +126,9 @@ export function validateAllocation(state, facts, catalog) {
     const { ordinary, background, expert, master, backgroundExpert, backgroundMaster, specialties,
         adjustments, grandfathered, decisions, mode } = state;
     const [fcbTrained, fcbExpert, fcbMaster] = FCB_KEYS.map(tier => fcbChoices(state, tier));
+    const released = state.fcbReleasedExpert ?? [];
     const choiceLists = [ordinary, background, expert, master, backgroundExpert, backgroundMaster,
-        fcbTrained, fcbExpert, fcbMaster];
+        fcbTrained, fcbExpert, fcbMaster, released];
     if (state.version !== 1 || state.catalogVersion !== 1 ||
         ![...choiceLists, specialties, adjustments, grandfathered, decisions].every(Array.isArray)) {
         return { errors: ["The saved allocation has an unsupported format."] };
@@ -155,7 +174,9 @@ export function validateAllocation(state, facts, catalog) {
     const masters = new Set([...master, ...backgroundMaster]);
     if (bad(fcbTrained, (_, id) => !baseTraining.has(id)) ||
         bad(fcbExpert, (_, id) => trained.has(id) && !experts.has(id) && !masters.has(id)) ||
-        bad(fcbMaster, (_, id) => !masters.has(id) && (experts.has(id) || fcbExpert.includes(id)))) {
+        bad(released, (skill, id) => !skill.background && trained.has(id) && fcbMaster.includes(id) &&
+            !experts.has(id) && !fcbExpert.includes(id)) ||
+        bad(fcbMaster, (_, id) => !masters.has(id) && (experts.has(id) || fcbExpert.includes(id) || released.includes(id)))) {
         errors.push("A skill FCB purchase duplicates a tier or lacks its prerequisite.");
     }
     if (fcbUsed(state) > skillFcb) errors.push("Skill FCB purchases exceed the points assigned in favored classes.");
@@ -180,6 +201,7 @@ export function setSkillTier(state, skill, tier, limit) {
     const retained = tier === "Untrained" ? [] : ["Trained"];
     const refund = fcbPurchases(state, id).filter(bought => !retained.includes(bought));
     if (refund.length) {
+        if (state.fcbReleasedExpert?.includes(id)) next.fcbReleasedExpert = state.fcbReleasedExpert.filter(choice => choice !== id);
         next.fcb = { ...state.fcb };
         for (const bought of refund) next.fcb[bought] = fcbChoices(state, bought).filter(choice => choice !== id);
     }
@@ -202,6 +224,43 @@ export function skillTier(id, state, valid = true) {
         if ([...state.ordinary, ...state.background].includes(id) || fcbChoices(state, "Trained").includes(id)) return "Trained";
     }
     return FREE.includes(id) ? "Trained" : "Untrained";
+}
+
+export function validSkillChoices(state, facts, catalog, mode) {
+    // Replay the existing choices in saved order. Keep the recoverable picks
+    // active when a level or credit change makes other picks invalid.
+    const effective = { ...emptyAllocation(), mode };
+    if (Array.isArray(state.adjustments)) effective.adjustments = state.adjustments
+        .filter(entry => Number.isSafeInteger(entry?.amount) && entry.reason?.trim?.());
+    const append = (id, changes) => {
+        if (typeof id !== "string" || !Object.hasOwn(catalog, id)) return;
+        const choice = { ...effective, ...changes() };
+        if (!validateAllocation(choice, facts, catalog).errors.length) Object.assign(effective, choice);
+    };
+    const saved = list => Array.isArray(list) ? list : [];
+    const addRegular = key => {
+        for (const id of saved(state[key])) append(id, () => ({ [key]: [...effective[key], id] }));
+    };
+    const addFcb = tier => {
+        for (const id of saved(state.fcb?.[tier])) append(id, () => ({
+            fcb: { ...effective.fcb, [tier]: [...fcbChoices(effective, tier), id] },
+            fcbReleasedExpert: tier === "Master" && saved(state.fcbReleasedExpert).includes(id)
+                ? [...(effective.fcbReleasedExpert ?? []), id] : effective.fcbReleasedExpert
+        }));
+    };
+
+    addRegular("background");
+    addRegular("ordinary");
+    addFcb("Trained");
+    if (state.mode === mode) {
+        addRegular("master");
+        addRegular("expert");
+    }
+    addRegular("backgroundMaster");
+    addRegular("backgroundExpert");
+    addFcb("Expert");
+    addFcb("Master");
+    return effective;
 }
 
 export function legacyFormulaIds(formula) {
