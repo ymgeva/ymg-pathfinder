@@ -110,10 +110,12 @@
     font-weight: normal;
 }
 
-.ymg-skill-table td:last-child button + button {
-    margin-inline-start: 0.2rem;
+.ymg-skill-name {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem;
 }
-
 
 .ymg-skill-tier-controls {
     display: flex;

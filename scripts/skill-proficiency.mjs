@@ -1,6 +1,6 @@
 import {
-    ADVENTURE, BACKGROUND, BACKGROUND_PICKS, BACKGROUND_UPGRADES, FCB_COST, FREE, KNOWLEDGE, MERGED, MODE_A_EXPERT, MODE_A_MASTER, RETIRED,
-    backgroundUpgradeLimits, effectiveRanks, emptyAllocation, fcbPurchases, fcbUsed, legacyFormulaIds, movePerformUpgrades, normalizeSkillId, permanentIntelligence, releaseFcbExpertSlots, resolveId,
+    ADVENTURE, BACKGROUND, BACKGROUND_EXPERT, BACKGROUND_MASTER, BACKGROUND_PICKS, FCB_COST, FREE, KNOWLEDGE, MERGED, MODE_A_EXPERT, MODE_A_MASTER, RETIRED,
+    backgroundUpgradeLimits, deleteBackgroundSkill, effectiveRanks, emptyAllocation, fcbPurchases, fcbUsed, legacyFormulaIds, migratePerformSpecialty, normalizeSkillId, permanentIntelligence, releaseFcbExpertSlots, resolveId,
     setFcbPurchase, setSkillTier, skillTier, validSkillChoices, validateAllocation
 } from "./skill-proficiency-rules.mjs";
 
@@ -13,7 +13,7 @@ const activeModels = new WeakMap();
 const sheetViews = new WeakMap();
 const protectedRoot = `flags.${MODULE}.${FLAG}`;
 const replaceAllocationPath = `flags.${MODULE}.==${FLAG}`;
-const labels = { athletics: "Athletics", prf: "Perform", arcana: "Arcana", folklore: "Folklore", nature: "Nature",
+const labels = { athletics: "Athletics", arcana: "Arcana", folklore: "Folklore", nature: "Nature",
     religion: "Religion", society: "Society" };
 const localSaves = new Set();
 let supported = false;
@@ -23,8 +23,9 @@ function applies(actor) {
 }
 
 function stateFor(actor) {
-    return releaseFcbExpertSlots(movePerformUpgrades(foundry.utils.deepClone(actor.getFlag(MODULE, FLAG) ??
-        { ...emptyAllocation(), mode: game.settings.get(MODULE, SETTINGS.mode) })));
+    const state = foundry.utils.deepClone(actor.getFlag(MODULE, FLAG) ??
+        { ...emptyAllocation(), mode: game.settings.get(MODULE, SETTINGS.mode) });
+    return releaseFcbExpertSlots(migratePerformSpecialty(state, actor._source.system.skills?.prf?.ability));
 }
 
 function intelligenceFor(actor) {
@@ -78,20 +79,20 @@ function buildModel(actor, state = stateFor(actor)) {
         const sources = defaults.filter(key => (mapping[key] ?? id) === id);
         return [id, ...sources, ...Object.keys(mapping).filter(key => mapping[key] === id)];
     };
-    for (const id of [...ADVENTURE, "prf"]) {
+    for (const id of ADVENTURE) {
         const stored = source[id] ?? {};
         const ability = id === "athletics" ? "str" : KNOWLEDGE.includes(id) ? "int" : stored.ability ?? "int";
         const name = labels[id] ?? game.i18n.localize(pf1.config.skills[id] ?? id);
-        catalog[id] = { id, name, ability, background: id === "prf", acp: id === "athletics" || (stored.acp ?? false),
+        catalog[id] = { id, name, ability, acp: id === "athletics" || (stored.acp ?? false),
             rt: KNOWLEDGE.includes(id) || (stored.rt ?? false), cs: classSources(id).some(key => classSkills.has(key)) };
     }
     for (const [category, label] of Object.entries(BACKGROUND)) {
         const parent = source[category] ?? {};
-        groups[category] = { name: label, ability: parent.ability ?? "int", acp: false, rt: true, cs: false, subSkills: {} };
+        groups[category] = { name: label, ability: parent.ability ?? "int", acp: false, rt: true, cs: true, subSkills: {} };
         for (const [id, skill] of Object.entries(parent.subSkills ?? {})) {
             catalog[`${category}.${id}`] = { id: `${category}.${id}`, category, name: skill.name ?? id,
                 ability: skill.ability ?? parent.ability ?? "int", acp: skill.acp ?? false, rt: skill.rt ?? true,
-                cs: classSkills.has(category) || classSkills.has(`${category}.${id}`), background: true };
+                cs: true, background: true };
         }
     }
     const specialtyErrors = [];
@@ -103,8 +104,13 @@ function buildModel(actor, state = stateFor(actor)) {
             specialtyErrors.push("A background specialty has an invalid or duplicate ID, category, name, or ability.");
             continue;
         }
-        catalog[id] = { id, category, name: name.trim(), ability, acp: false, rt: true, background: true,
-            cs: classSkills.has(category) || classSkills.has(id) };
+        catalog[id] = { id, category, name: name.trim(), ability, acp: false, rt: true, background: true, cs: true };
+    }
+    const removedBackground = [];
+    for (const id of Array.isArray(state.hiddenBackground) ? state.hiddenBackground : []) {
+        if (!catalog[id]?.background) continue;
+        removedBackground.push(catalog[id]);
+        delete catalog[id];
     }
     const { errors, limit, training } = validateAllocation(state, facts, catalog);
     const mode = game.settings.get(MODULE, SETTINGS.mode);
@@ -113,7 +119,7 @@ function buildModel(actor, state = stateFor(actor)) {
         errors.push("The recorded starting class is missing. Ask the GM to correct it.");
     }
     errors.push(...specialtyErrors);
-    return { state, facts, catalog, groups, limit, training, errors, mapping, mode };
+    return { state, facts, catalog, groups, removedBackground, limit, training, errors, mapping, mode };
 }
 
 function project(actor) {
@@ -362,7 +368,7 @@ function counters(model, background) {
     const { limit, state, facts } = model;
     if (!limit) return element("p", "Allocation needs review.");
     const sharedTraining = state.ordinary.filter(id => model.catalog[id]?.background).length;
-    const backgroundLimits = backgroundUpgradeLimits(facts.level, state.backgroundMaster.length);
+    const backgroundLimits = backgroundUpgradeLimits(facts.level);
     const pointsUsed = state.expert.length + 3 * state.master.length;
     const pointModel = state.mode === "B";
     const caps = pointModel ? {
@@ -391,7 +397,7 @@ function counters(model, background) {
     fcbCell.append(element("dt", "Skill FCB"), element("dd", `${fcb} / ${facts.skillFcb}`));
     totals.append(fcbCell);
     wrapper.append(totals);
-    const next = (background ? [...BACKGROUND_PICKS, ...BACKGROUND_UPGRADES]
+    const next = (background ? [...BACKGROUND_PICKS, ...BACKGROUND_EXPERT, ...BACKGROUND_MASTER]
         : [5, 10, 15, 20, ...(pointModel ? [4, 5] : [...MODE_A_EXPERT, ...MODE_A_MASTER])])
         .filter(level => level > facts.level).sort((left, right) => left - right)[0];
     const notes = background ? [
@@ -424,11 +430,12 @@ function fcbPicker(skill, tier, model, change) {
     return picker;
 }
 
-function skillTable(actor, model, draft, background, onTier, onFcb) {
+function skillTable(actor, model, draft, background, onTier, onFcb, onDelete) {
     const table = element("table", undefined, { class: "ymg-skill-table" });
     const head = table.createTHead().insertRow();
     const columns = ["Skill", "Ability", "Tier", "Ranks", "Class skill"];
-    if (!draft) columns.push("Modifier", "Roll");
+    if (!draft) columns.push("Modifier");
+    if (draft && background) columns.push("Delete");
     for (const label of columns) head.append(element("th", label, { scope: "col" }));
     const body = table.createTBody();
     const skills = Object.values(model.catalog).filter(skill => Boolean(skill.background) === background)
@@ -437,11 +444,25 @@ function skillTable(actor, model, draft, background, onTier, onFcb) {
     for (const skill of skills) {
         const row = body.insertRow();
         row.dataset.skillId = skill.id;
-        const info = draft ? skill : actor.getSkillInfo(skill.id);
+        const saved = activeModels.get(actor)?.catalog[skill.id];
+        const info = saved ? actor.getSkillInfo(skill.id) : null;
         const title = description(skill);
         const tier = draft ? skillTier(skill.id, draft) : info.tier;
         const ranks = draft ? effectiveRanks(model.facts.level, tier) : info.rank;
-        row.append(element("th", title, { scope: "row" }), element("td", skill.ability.toUpperCase()));
+        const nameCell = element("th", undefined, { scope: "row" });
+        const nameAndActions = element("div", undefined, { class: "ymg-skill-name" });
+        const rollControl = button("Roll", () => actor.rollSkill(skill.id));
+        rollControl.setAttribute("aria-label", `Roll ${title}`);
+        rollControl.disabled = !actor.isOwner || !info;
+        if (draft && !info) rollControl.title = "Save this skill before rolling.";
+        nameAndActions.append(rollControl, element("span", title));
+        if (KNOWLEDGE.includes(skill.id) && !rollControl.disabled && !info.rank) {
+            const recall = button("Everyday recall", () => actor.rollSkill(skill.id, { task: "everydayRecall" }));
+            recall.setAttribute("aria-label", `Everyday recall for ${title}`);
+            nameAndActions.append(recall);
+        }
+        nameCell.append(nameAndActions);
+        row.append(nameCell, element("td", skill.ability.toUpperCase()));
         const tierCell = row.insertCell();
         if (draft) {
             const options = ["Untrained", "Trained", "Expert", "Master"]
@@ -460,13 +481,12 @@ function skillTable(actor, model, draft, background, onTier, onFcb) {
             tierCell.textContent = tier;
         }
         if (fcbPurchases(model.state, skill.id).length) tierCell.append(element("small", "Uses FCB", { class: "ymg-skill-hint" }));
-        row.append(element("td", ranks), element("td", info.cs ? "Yes" : "—"));
-        if (draft) continue;
-        row.append(element("td", info.mod >= 0 ? `+${info.mod}` : info.mod));
-        const controls = row.insertCell();
-        controls.append(button("Roll", () => actor.rollSkill(skill.id)));
-        if (KNOWLEDGE.includes(skill.id) && !info.rank) {
-            controls.append(button("Everyday recall", () => actor.rollSkill(skill.id, { task: "everydayRecall" })));
+        row.append(element("td", ranks), element("td", skill.cs ? "Yes" : "—"));
+        if (!draft) row.append(element("td", info.mod >= 0 ? `+${info.mod}` : info.mod));
+        if (draft && background) {
+            const remove = button("Delete", () => onDelete(skill));
+            remove.setAttribute("aria-label", `Delete ${title}`);
+            row.insertCell().append(remove);
         }
     }
     return table;
@@ -663,13 +683,32 @@ function renderSheet(app, html) {
                 panel.querySelector('input[aria-label="Specialty name"]')?.focus();
             }));
         }
-        if (background && draft) scroller.append(specialtyEditor(model, view, render));
+        if (draft) {
+            scroller.append(element("p", "Rolls use saved tiers.", { class: "ymg-skill-hint" }));
+            if (background) {
+                scroller.append(specialtyEditor(model, view, render));
+                if (model.removedBackground.length) {
+                    const restore = element("details");
+                    restore.append(element("summary", "Restore removed background skills"));
+                    for (const skill of model.removedBackground) {
+                        restore.append(button(`Restore ${description(skill)}`, () => {
+                            view.draft = { ...draft, hiddenBackground: draft.hiddenBackground.filter(id => id !== skill.id) };
+                            render();
+                        }));
+                    }
+                    scroller.append(restore);
+                }
+            }
+        }
         scroller.append(skillTable(actor, model, draft, background, (skill, tier) => {
             view.draft = setSkillTier(draft, skill, tier, model.limit);
             render(skill.id);
         }, (skill, tier) => {
             view.draft = setFcbPurchase(draft, skill.id, tier);
             render(skill.id, "fcb");
+        }, skill => {
+            view.draft = deleteBackgroundSkill(draft, skill);
+            render();
         }));
         scroller.addEventListener("scroll", () => { view.scroll[Number(background)] = scroller.scrollTop; });
         panel.replaceChildren(toolbar, counters(model, background), scroller);

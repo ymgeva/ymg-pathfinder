@@ -15,7 +15,8 @@ export const ADVENTURE = ["acr", "athletics", "arcana", "blf", "dev", "dip", "di
     "sen", "slt", "society", "ste", "sur", "umd"];
 export const MODE_A_EXPERT = [4, 8, 12, 16, 20];
 export const MODE_A_MASTER = [5, 10, 17];
-export const BACKGROUND_UPGRADES = [5, 10];
+export const BACKGROUND_EXPERT = [5, 13];
+export const BACKGROUND_MASTER = [9, 20];
 export const BACKGROUND_PICKS = [5, 9, 13, 17];
 export const FCB_COST = { Trained: 3, Expert: 3, Master: 5 };
 const FCB_KEYS = Object.keys(FCB_COST);
@@ -61,13 +62,26 @@ export const emptyAllocation = () => ({
     adjustments: [], grandfathered: [], decisions: []
 });
 
-export function movePerformUpgrades(state) {
+export function migratePerformSpecialty(state, ability = "cha") {
+    const id = "prf.ymg-legacy-perform";
+    const choices = ["ordinary", "background", "expert", "master", "backgroundExpert", "backgroundMaster"];
+    const keys = choices.filter(key => Array.isArray(state[key]) && state[key].includes("prf"));
+    const purchases = FCB_KEYS.filter(tier => Array.isArray(state.fcb?.[tier]) && state.fcb[tier].includes("prf"));
+    if (!keys.length && !purchases.length) return state;
     const next = { ...state };
+    const replace = ids => [...new Set(ids.map(choice => choice === "prf" ? id : choice))];
+    for (const key of keys) next[key] = replace(state[key]);
     for (const [adventuring, background] of [["expert", "backgroundExpert"], ["master", "backgroundMaster"]]) {
-        if (!next[adventuring]?.includes("prf")) continue;
-        next[adventuring] = next[adventuring].filter(id => id !== "prf");
-        next[background] = [...new Set([...next[background], "prf"])];
+        if (!keys.includes(adventuring)) continue;
+        next[adventuring] = next[adventuring].filter(choice => choice !== id);
+        next[background] = [...new Set([...next[background], id])];
     }
+    if (purchases.length) {
+        next.fcb = { ...state.fcb };
+        for (const tier of purchases) next.fcb[tier] = replace(state.fcb[tier]);
+    }
+    if (!Array.isArray(next.specialties) || next.specialties.some(skill => skill?.id === id)) return next;
+    next.specialties = [...next.specialties, { id, category: "prf", name: "General", ability }];
     return next;
 }
 
@@ -127,13 +141,17 @@ export function validateAllocation(state, facts, catalog) {
         adjustments, grandfathered, decisions, mode } = state;
     const [fcbTrained, fcbExpert, fcbMaster] = FCB_KEYS.map(tier => fcbChoices(state, tier));
     const released = state.fcbReleasedExpert ?? [];
+    const hiddenBackground = state.hiddenBackground ?? [];
     const choiceLists = [ordinary, background, expert, master, backgroundExpert, backgroundMaster,
         fcbTrained, fcbExpert, fcbMaster, released];
     if (state.version !== 1 || state.catalogVersion !== 1 ||
-        ![...choiceLists, specialties, adjustments, grandfathered, decisions].every(Array.isArray)) {
+        ![...choiceLists, specialties, adjustments, grandfathered, decisions, hiddenBackground].every(Array.isArray)) {
         return { errors: ["The saved allocation has an unsupported format."] };
     }
     if (mode !== "A" && mode !== "B") errors.push("Choose a supported advancement model.");
+    if (hiddenBackground.some(id => typeof id !== "string") || new Set(hiddenBackground).size !== hiddenBackground.length) {
+        errors.push("Removed background skills must have distinct skill IDs.");
+    }
     if (choiceLists.some(list => list.some(id => typeof id !== "string") || new Set(list).size !== list.length)) {
         errors.push("Each choice must be a distinct skill ID.");
     }
@@ -164,7 +182,7 @@ export function validateAllocation(state, facts, catalog) {
         (expert.length && level < 4) || (master.length && level < 5))) {
         errors.push("Adventuring upgrades exceed the point budget or unlock level.");
     }
-    const backgroundLimit = backgroundUpgradeLimits(level, backgroundMaster.length);
+    const backgroundLimit = backgroundUpgradeLimits(level);
     if (bad([...backgroundExpert, ...backgroundMaster], (skill, id) => skill.background && trained.has(id)) ||
         backgroundExpert.some(id => backgroundMaster.includes(id)) ||
         backgroundMaster.length > backgroundLimit.master || backgroundExpert.length > backgroundLimit.expert) {
@@ -183,12 +201,22 @@ export function validateAllocation(state, facts, catalog) {
     return { errors, limit, training: ordinaryTrainingBudget(level, base, intelligence, adjustment, human) };
 }
 
-export function backgroundUpgradeLimits(level, masterUsed) {
-    const [expertLevel, advancedLevel] = BACKGROUND_UPGRADES;
+export function backgroundUpgradeLimits(level) {
     return {
-        expert: level >= advancedLevel ? (masterUsed ? 0 : 2) : Number(level >= expertLevel),
-        master: Number(level >= advancedLevel)
+        expert: BACKGROUND_EXPERT.filter(unlock => unlock <= level).length,
+        master: BACKGROUND_MASTER.filter(unlock => unlock <= level).length
     };
+}
+
+export function deleteBackgroundSkill(state, skill) {
+    const { id } = skill;
+    const next = setSkillTier(state, skill, "Untrained");
+    if (state.specialties.some(specialty => specialty.id === id)) {
+        next.specialties = state.specialties.filter(specialty => specialty.id !== id);
+    } else {
+        next.hiddenBackground = [...new Set([...(state.hiddenBackground ?? []), id])];
+    }
+    return next;
 }
 
 export function setSkillTier(state, skill, tier, limit) {
